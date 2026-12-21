@@ -1,6 +1,9 @@
 package br.com.wwhdfeminino.studio
 
 import android.os.Bundle
+import android.content.Context
+import android.net.Uri
+import java.util.UUID
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -65,6 +68,67 @@ suspend fun apiGet(
             connection.errorStream
         }
 
+        val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
+
+        if (code !in 200..299) {
+            throw Exception("HTTP $code: $body")
+        }
+
+        JSONObject(body)
+    } finally {
+        connection.disconnect()
+    }
+}
+
+
+suspend fun apiUploadZip(
+    base: String,
+    token: String,
+    context: Context,
+    uri: Uri
+): JSONObject = withContext(Dispatchers.IO) {
+    val boundary = "----WWHDStudio${UUID.randomUUID()}"
+    val connection = (URL(base.trimEnd('/') + "/api/import")
+        .openConnection() as HttpURLConnection)
+
+    try {
+        connection.requestMethod = "POST"
+        connection.doOutput = true
+        connection.connectTimeout = 15000
+        connection.readTimeout = 180000
+        connection.setRequestProperty(
+            "Authorization", "Bearer $token"
+        )
+        connection.setRequestProperty(
+            "Content-Type", "multipart/form-data; boundary=$boundary"
+        )
+        connection.setRequestProperty("Accept", "application/json")
+
+        connection.outputStream.buffered().use { output ->
+            val header = (
+                "--$boundary\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"pacote.zip\"\r\n" +
+                "Content-Type: application/zip\r\n\r\n"
+            )
+            output.write(header.toByteArray(Charsets.UTF_8))
+
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw Exception("Não foi possível abrir o ZIP.")
+
+            input.use { source ->
+                source.copyTo(output, bufferSize = 64 * 1024)
+            }
+
+            output.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+            output.flush()
+        }
+
+        val code = connection.responseCode
+        val stream = if (code in 200..299) {
+            connection.inputStream
+        } else {
+            connection.errorStream
+        }
         val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
 
         if (code !in 200..299) {
@@ -167,6 +231,41 @@ fun StudioApp() {
                 }
             } catch (e: Exception) {
                 status = "Erro ao importar patch: ${e.message}"
+            }
+        }
+    }
+
+    val zipPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                loading = true
+                status = "Enviando pacote ZIP para análise..."
+                try {
+                    val result = apiUploadZip(server, token, context, uri)
+                    val report = result.optJSONObject("report")
+                        ?: throw Exception("O servidor não retornou o relatório.")
+
+                    val reportData = apiGet(server, "/api/reports", token)
+                    val reportArray = reportData.optJSONArray("reports")
+                        ?: JSONArray()
+
+                    reports = (0 until reportArray.length()).map { i ->
+                        val item = reportArray.getJSONObject(i)
+                        StudioReport(
+                            item.optString("id"),
+                            item.optString("filename"),
+                            item.optLong("size")
+                        )
+                    }
+
+                    status = "Análise concluída! Plataforma: ${report.optString("platform")}. Arquivos: ${report.optInt("total_files")}."
+                } catch (e: Exception) {
+                    status = "Erro na importação ZIP: ${e.message}"
+                } finally {
+                    loading = false
+                }
             }
         }
     }
@@ -313,28 +412,33 @@ fun StudioApp() {
 
             Divider(Modifier.padding(vertical = 12.dp))
 
-            Text("FERRAMENTAS LOCAIS",
-                style = MaterialTheme.typography.subtitle1)
+            Text(
+                "IMPORTAÇÃO E ANÁLISE DE PACOTES",
+                style = MaterialTheme.typography.subtitle1
+            )
 
-            Row {
-                Button(
-                    onClick = { ptPicker.launch("application/json") }
-                ) {
-                    Text("Importar português")
-                }
-
-                Spacer(Modifier.width(8.dp))
-
-                Button(
-                    onClick = { femalePicker.launch("application/json") }
-                ) {
-                    Text("Importar patch")
-                }
+            Button(
+                onClick = {
+                    zipPicker.launch(
+                        arrayOf(
+                            "application/zip",
+                            "application/x-zip-compressed",
+                            "application/octet-stream"
+                        )
+                    )
+                },
+                enabled = connected && !loading,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Selecionar pacote ZIP")
             }
 
             Text(
-                "Português: ${portuguese.size} | Patch: ${female.size}"
+                "Compatível com pacotes de mods e traduções de GameCube e Wii U.",
+                style = MaterialTheme.typography.caption
             )
+
+            Divider(Modifier.padding(vertical = 10.dp))
 
             Button(
                 onClick = {
